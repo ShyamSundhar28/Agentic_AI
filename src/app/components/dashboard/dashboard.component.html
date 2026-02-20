@@ -1,0 +1,86 @@
+<div class="page">
+  <header>
+    <h1>Agentic AI SQL Dashboard (Angular + API)</h1>
+    <p>Upload CSV, backend validates data, then run safe SQL via buttons/toggles or chat.</p>
+  </header>
+
+  <section class="card">
+    <h2>1) Upload valid data</h2>
+    <input type="file" accept=".csv" (change)="onFileUpload($event)" />
+    <p class="hint">Required columns: employee_id, employee_name, department, income</p>
+    <p class="hint">Backend API expected at <code>http://localhost:8000</code></p>
+
+    <div *ngIf="report" class="report">
+      <strong>Preprocessing report:</strong>
+      <pre>{{ report | json }}</pre>
+    </div>
+
+    <p *ngIf="datasetId" class="success">Dataset ready. ID: {{ datasetId }}</p>
+
+    <ul *ngIf="errors.length" class="errors">
+      <li *ngFor="let err of errors">{{ err }}</li>
+    </ul>
+  </section>
+
+  <section class="card" *ngIf="datasetId">
+    <h2>2) Query controls (buttons + toggles)</h2>
+
+    <div class="controls">
+      <label>Top N
+        <input type="number" min="1" max="50" [(ngModel)]="topN" />
+      </label>
+      <button (click)="runTopN()">Run: Top N Earners</button>
+      <button (click)="runTopEarner()">Run: Top Earner</button>
+    </div>
+
+    <div class="controls">
+      <label>Income Threshold
+        <input type="number" min="0" step="1000" [(ngModel)]="threshold" />
+      </label>
+      <button (click)="runAboveThreshold()">Run: Income Above Threshold</button>
+      <button (click)="runAverageByDepartment()">Run: Average by Department</button>
+    </div>
+
+    <details>
+      <summary>Available templates</summary>
+      <ul>
+        <li *ngFor="let template of templates">
+          <strong>{{ template.name }}</strong> — {{ template.description }}
+        </li>
+      </ul>
+    </details>
+  </section>
+
+  <section class="card" *ngIf="datasetId">
+    <h2>3) Chat-style query</h2>
+    <input
+      class="question"
+      [(ngModel)]="question"
+      placeholder="Which employee has more income than others?"
+    />
+    <button (click)="runChatQuery()">Run Chat Query</button>
+  </section>
+
+  <section class="card" *ngIf="generatedSql">
+    <h2>Generated SQL</h2>
+    <pre>{{ generatedSql }}</pre>
+  </section>
+
+  <section class="card" *ngIf="queryResults.length">
+    <h2>Results</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th *ngFor="let key of (queryResults[0] | keyvalue)">{{ key.key }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr *ngFor="let row of queryResults">
+            <td *ngFor="let col of (row | keyvalue)">{{ col.value }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
