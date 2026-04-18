@@ -1,38 +1,18 @@
-export interface EmployeeRow {
-  employee_id: string;
-  employee_name: string;
-  department: string;
-  income: number;
-  [key: string]: string | number;
+export interface JobApplicationRequest {
+  job_description: string;
+  company_name: string;
+  role: string;
+  output_folder: string;
+  applicant_name: string;
+  application_date?: string;
+  tracker_excel_filename?: string;
+  resume_filename?: string;
 }
 
-export interface ValidationResult {
-  valid: boolean;
-  errors: string[];
-}
-
-export interface PreprocessReport {
-  rows_before: number;
-  rows_after: number;
-  duplicates_removed: number;
-  null_counts: Record<string, number>;
-}
-
-export interface QueryTemplate {
-  key: string;
-  name: string;
-  description: string;
-  sql: string;
-}
-
-export interface UploadResponse {
-  dataset_id: string;
-  report: PreprocessReport;
-  errors: string[];
-  row_count: number;
-}
-
-export interface QueryResponse {
-  sql: string;
-  rows: Record<string, unknown>[];
+export interface JobApplicationResponse {
+  resume_path: string;
+  tracker_path: string;
+  applied_date: string;
+  extracted_keywords: string[];
+  metadata_row_number: number;
 }
