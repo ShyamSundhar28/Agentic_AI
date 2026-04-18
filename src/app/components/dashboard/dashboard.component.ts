@@ -1,8 +1,8 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnInit } from '@angular/core';
+import { Component } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { JobApplicationRequest, JobApplicationResponse } from '../../models/dashboard.models';
 import { DashboardService } from '../../services/dashboard.service';
-import { PreprocessReport, QueryTemplate } from '../../models/dashboard.models';
 
 @Component({
   selector: 'app-dashboard',
@@ -11,102 +11,48 @@ import { PreprocessReport, QueryTemplate } from '../../models/dashboard.models';
   templateUrl: './dashboard.component.html',
   styleUrl: './dashboard.component.css'
 })
-export class DashboardComponent implements OnInit {
-  datasetId = '';
-  queryResults: Record<string, unknown>[] = [];
-  report: PreprocessReport | null = null;
+export class DashboardComponent {
+  form: JobApplicationRequest = {
+    job_description: '',
+    company_name: '',
+    role: '',
+    output_folder: 'S:/Resume/Claude',
+    applicant_name: 'Candidate',
+    application_date: '',
+    tracker_excel_filename: 'job_applications.xlsx',
+    resume_filename: '',
+    application_folder_name: ''
+  };
+
+  result: JobApplicationResponse | null = null;
   errors: string[] = [];
-  generatedSql = '';
-  templates: QueryTemplate[] = [];
+  isSubmitting = false;
 
-  topN = 5;
-  threshold = 100000;
-  question = '';
+  constructor(private readonly dashboardService: DashboardService) {}
 
-  constructor(public readonly dashboardService: DashboardService) {}
-
-  async ngOnInit(): Promise<void> {
-    try {
-      this.templates = await this.dashboardService.getTemplates();
-    } catch {
-      this.errors = ['Unable to load query templates. Ensure backend API is running.'];
-    }
-  }
-
-  async onFileUpload(event: Event): Promise<void> {
-    const input = event.target as HTMLInputElement;
-    const file = input.files?.[0];
-    if (!file) return;
-
+  async submit(): Promise<void> {
     this.errors = [];
-    this.queryResults = [];
-    this.generatedSql = '';
+    this.result = null;
 
+    if (!this.form.job_description || !this.form.company_name || !this.form.role || !this.form.output_folder) {
+      this.errors = ['Please fill job description, company name, role, and output folder.'];
+      return;
+    }
+
+    this.isSubmitting = true;
     try {
-      const response = await this.dashboardService.uploadCsv(file);
-      this.report = response.report;
-
-      if (response.errors.length > 0) {
-        this.errors = response.errors;
-        this.datasetId = '';
-        return;
-      }
-
-      this.datasetId = response.dataset_id;
+      const payload: JobApplicationRequest = {
+        ...this.form,
+        application_date: this.form.application_date || undefined,
+        tracker_excel_filename: this.form.tracker_excel_filename || undefined,
+        resume_filename: this.form.resume_filename || undefined,
+        application_folder_name: this.form.application_folder_name || undefined
+      };
+      this.result = await this.dashboardService.processJobApplication(payload);
     } catch (error) {
-      this.errors = [error instanceof Error ? error.message : 'Unable to upload CSV file.'];
+      this.errors = [error instanceof Error ? error.message : 'Failed to generate files and update tracker.'];
+    } finally {
+      this.isSubmitting = false;
     }
-  }
-
-  runTopN(): Promise<void> {
-    return this.runTemplate('top_n_earners');
-  }
-
-  runTopEarner(): Promise<void> {
-    return this.runTemplate('top_earner');
-  }
-
-  runAboveThreshold(): Promise<void> {
-    return this.runTemplate('above_threshold');
-  }
-
-  runAverageByDepartment(): Promise<void> {
-    return this.runTemplate('avg_by_department');
-  }
-
-  async runChatQuery(): Promise<void> {
-    if (!this.ensureDataset()) return;
-
-    this.errors = [];
-    try {
-      const response = await this.dashboardService.runChatQuery(this.datasetId, this.question, this.topN, this.threshold);
-      this.generatedSql = response.sql;
-      this.queryResults = response.rows;
-    } catch (error) {
-      this.queryResults = [];
-      this.errors = [error instanceof Error ? error.message : 'Query execution failed.'];
-    }
-  }
-
-  private async runTemplate(templateKey: string): Promise<void> {
-    if (!this.ensureDataset()) return;
-
-    this.errors = [];
-    try {
-      const response = await this.dashboardService.runTemplateQuery(this.datasetId, templateKey, this.topN, this.threshold);
-      this.generatedSql = response.sql;
-      this.queryResults = response.rows;
-    } catch (error) {
-      this.queryResults = [];
-      this.errors = [error instanceof Error ? error.message : 'Query execution failed.'];
-    }
-  }
-
-  private ensureDataset(): boolean {
-    if (!this.datasetId) {
-      this.errors = ['Upload and validate a CSV first.'];
-      return false;
-    }
-    return true;
   }
 }

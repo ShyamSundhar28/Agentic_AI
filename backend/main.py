@@ -1,118 +1,54 @@
 from __future__ import annotations
 
-import csv
-import io
 import re
-import sqlite3
-import uuid
-from dataclasses import dataclass
-from threading import Lock
-from typing import Any
+from datetime import date
+from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from docx import Document
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from openpyxl import Workbook, load_workbook
 from pydantic import BaseModel, Field
+from reportlab.lib.pagesizes import LETTER
+from reportlab.pdfgen import canvas
 
-REQUIRED_COLUMNS = {"employee_id", "employee_name", "department", "income"}
-BLOCKED_SQL_PATTERNS = [
-    r"\bdrop\b",
-    r"\bdelete\b",
-    r"\bupdate\b",
-    r"\balter\b",
-    r"\btruncate\b",
-    r"\battach\b",
-    r"\bdetach\b",
-    r"\bcopy\b",
+TRACKER_HEADERS = [
+    "Application Date",
+    "Company Name",
+    "Role",
+    "Application Folder",
+    "Resume DOCX",
+    "Resume PDF",
+    "Description",
+    "Job Description",
 ]
 
 
-@dataclass(frozen=True)
-class QueryTemplate:
-    key: str
-    name: str
-    description: str
-    sql: str
+class JobApplicationRequest(BaseModel):
+    job_description: str = Field(..., min_length=20)
+    company_name: str = Field(..., min_length=2)
+    role: str = Field(..., min_length=2)
+    output_folder: str = Field(..., min_length=1, description="Base folder like S:/Resume/Claude")
+    applicant_name: str = Field(default="Candidate")
+    application_date: str | None = Field(default=None, description="Format: YYYY-MM-DD")
+    tracker_excel_filename: str = Field(default="job_applications.xlsx")
+    resume_filename: str | None = Field(default=None, description="Optional custom DOCX filename")
+    application_folder_name: str | None = Field(default=None, description="Optional folder under output_folder")
 
 
-TEMPLATES = {
-    "top_earner": QueryTemplate(
-        key="top_earner",
-        name="Top Earner",
-        description="Show the employee with highest income",
-        sql=(
-            "SELECT employee_id, employee_name, department, income "
-            "FROM employees ORDER BY income DESC LIMIT 1"
-        ),
-    ),
-    "top_n_earners": QueryTemplate(
-        key="top_n_earners",
-        name="Top N Earners",
-        description="Show top N employees by income",
-        sql=(
-            "SELECT employee_id, employee_name, department, income "
-            "FROM employees ORDER BY income DESC LIMIT {n}"
-        ),
-    ),
-    "avg_by_department": QueryTemplate(
-        key="avg_by_department",
-        name="Average Income by Department",
-        description="Compare departments by average income",
-        sql=(
-            "SELECT department, ROUND(AVG(income), 2) AS avg_income, COUNT(*) AS employee_count "
-            "FROM employees GROUP BY department ORDER BY avg_income DESC"
-        ),
-    ),
-    "above_threshold": QueryTemplate(
-        key="above_threshold",
-        name="Income Above Threshold",
-        description="Show employees with income above threshold",
-        sql=(
-            "SELECT employee_id, employee_name, department, income "
-            "FROM employees WHERE income > {threshold} ORDER BY income DESC"
-        ),
-    ),
-}
+class JobApplicationResponse(BaseModel):
+    application_folder: str
+    resume_docx_path: str
+    resume_pdf_path: str
+    tracker_path: str
+    applied_date: str
+    extracted_keywords: list[str]
+    ats_bullets: list[str]
+    summary_preview: str
+    metadata_row_number: int
 
 
-class PreprocessReport(BaseModel):
-    rows_before: int
-    rows_after: int
-    duplicates_removed: int
-    null_counts: dict[str, int]
-
-
-class UploadResponse(BaseModel):
-    dataset_id: str
-    report: PreprocessReport
-    errors: list[str]
-    row_count: int
-
-
-class QueryRequest(BaseModel):
-    dataset_id: str
-    sql: str
-
-
-class TemplateQueryRequest(BaseModel):
-    dataset_id: str
-    template_key: str
-    top_n: int = Field(default=5, ge=1, le=100)
-    threshold: float = Field(default=100000.0, ge=0)
-
-
-class ChatQueryRequest(BaseModel):
-    dataset_id: str
-    question: str
-    top_n: int = Field(default=5, ge=1, le=100)
-    threshold: float = Field(default=100000.0, ge=0)
-
-
-class QueryResponse(BaseModel):
-    sql: str
-    rows: list[dict[str, Any]]
-
-
-app = FastAPI(title="Agentic AI Dashboard API", version="0.1.0")
+app = FastAPI(title="Job Application Tracker API", version="1.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -122,127 +58,221 @@ app.add_middleware(
 )
 
 
-_DATASETS: dict[str, list[dict[str, Any]]] = {}
-_LOCK = Lock()
+def slugify(value: str) -> str:
+    safe = re.sub(r"[^a-zA-Z0-9]+", "_", value.strip())
+    return safe.strip("_").lower() or "file"
 
 
-def normalize_key(key: str) -> str:
-    key = key.strip().lower()
-    key = re.sub(r"[^a-z0-9]+", "_", key)
-    return key.strip("_")
+def extract_keywords(job_description: str, limit: int = 12) -> list[str]:
+    stop_words = {
+        "the",
+        "and",
+        "for",
+        "with",
+        "you",
+        "your",
+        "are",
+        "our",
+        "this",
+        "that",
+        "from",
+        "will",
+        "have",
+        "has",
+        "into",
+        "their",
+        "about",
+        "role",
+        "job",
+        "team",
+        "years",
+        "year",
+        "experience",
+    }
+    words = re.findall(r"[a-zA-Z][a-zA-Z0-9+#.-]{2,}", job_description.lower())
+    counts: dict[str, int] = {}
+    for word in words:
+        if word in stop_words:
+            continue
+        counts[word] = counts.get(word, 0) + 1
+
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return [word for word, _ in ranked[:limit]]
 
 
-def parse_income(value: Any) -> float | None:
-    try:
-        parsed = float(str(value).strip())
-        return parsed
-    except (TypeError, ValueError):
-        return None
+def build_ats_bullets(role: str, keywords: list[str]) -> list[str]:
+    top_keywords = keywords[:6]
+    return [
+        f"Tailored professional summary aligned with {role} responsibilities and measurable outcomes.",
+        (
+            "Core ATS keywords: "
+            + ", ".join(top_keywords)
+            + "."
+            if top_keywords
+            else "Core ATS keywords included from provided job description."
+        ),
+        "Delivered cross-functional projects using data-driven decisions, stakeholder communication, and process improvements.",
+        "Built automation and documentation to improve execution speed, quality, and reliability.",
+        "Demonstrated ownership from planning to delivery with clear impact metrics and continuous optimization.",
+    ]
 
 
-def preprocess_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], PreprocessReport]:
-    normalized: list[dict[str, Any]] = []
-    for row in rows:
-        mapped: dict[str, Any] = {}
-        for key, value in row.items():
-            clean_key = normalize_key(str(key))
-            mapped[clean_key] = str(value).strip() if value is not None else ""
-
-        if "income" in mapped:
-            mapped["income"] = parse_income(mapped["income"])
-        normalized.append(mapped)
-
-    deduped_map: dict[str, dict[str, Any]] = {}
-    for row in normalized:
-        deduped_map[str(sorted(row.items()))] = row
-    deduped = list(deduped_map.values())
-
-    null_counts: dict[str, int] = {}
-    for row in deduped:
-        for key, value in row.items():
-            is_null = value in (None, "")
-            if isinstance(value, float) and value != value:  # NaN
-                is_null = True
-            if is_null:
-                null_counts[key] = null_counts.get(key, 0) + 1
-
-    report = PreprocessReport(
-        rows_before=len(rows),
-        rows_after=len(deduped),
-        duplicates_removed=len(rows) - len(deduped),
-        null_counts=null_counts,
-    )
-    return deduped, report
-
-
-def validate_rows(rows: list[dict[str, Any]]) -> list[str]:
-    errors: list[str] = []
-    if not rows:
-        return ["No data rows found in file."]
-
-    missing = REQUIRED_COLUMNS - set(rows[0].keys())
-    if missing:
-        errors.append(f"Missing required columns: {sorted(missing)}")
-
-    if not any(isinstance(r.get("income"), (float, int)) and r.get("income") is not None for r in rows):
-        errors.append("Column 'income' has no valid numeric values.")
-
-    return errors
-
-
-def is_safe_sql(sql: str) -> tuple[bool, str]:
-    lowered = sql.lower().strip()
-    if ";" in lowered:
-        return False, "Only one statement is allowed (no semicolons)."
-    if not lowered.startswith("select") and not lowered.startswith("with"):
-        return False, "Only SELECT/WITH queries are allowed."
-    for pattern in BLOCKED_SQL_PATTERNS:
-        if re.search(pattern, lowered):
-            return False, f"Blocked SQL keyword detected: {pattern}"
-    return True, "OK"
-
-
-def run_query(rows: list[dict[str, Any]], sql: str) -> list[dict[str, Any]]:
-    safe, reason = is_safe_sql(sql)
-    if not safe:
-        raise HTTPException(status_code=400, detail=reason)
-
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.execute(
-        """
-        CREATE TABLE employees (
-            employee_id TEXT,
-            employee_name TEXT,
-            department TEXT,
-            income REAL
-        )
-        """
+def build_summary_preview(role: str) -> str:
+    return (
+        f"Results-driven professional with experience mapped to {role}. "
+        "Resume content optimized for ATS screening using role-specific keywords and impact-focused language."
     )
 
-    conn.executemany(
-        "INSERT INTO employees (employee_id, employee_name, department, income) VALUES (?, ?, ?, ?)",
+
+def wrap_text(text: str, width: int = 95) -> list[str]:
+    words = text.split()
+    if not words:
+        return [""]
+
+    lines: list[str] = []
+    current = words[0]
+    for word in words[1:]:
+        candidate = f"{current} {word}"
+        if len(candidate) <= width:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+    lines.append(current)
+    return lines
+
+
+def create_resume_docx(
+    *,
+    applicant_name: str,
+    role: str,
+    company_name: str,
+    job_description: str,
+    keywords: list[str],
+    ats_bullets: list[str],
+    summary_preview: str,
+    output_path: Path,
+) -> None:
+    document = Document()
+    document.add_heading(applicant_name, level=0)
+    document.add_paragraph(f"Target Role: {role}")
+    document.add_paragraph(f"Company: {company_name}")
+
+    document.add_heading("Professional Summary", level=1)
+    document.add_paragraph(summary_preview)
+
+    document.add_heading("Key Skills", level=1)
+    document.add_paragraph(", ".join(keywords) if keywords else "Communication, Collaboration, Problem Solving")
+
+    document.add_heading("Selected Achievements", level=1)
+    for bullet in ats_bullets:
+        document.add_paragraph(bullet, style="List Bullet")
+
+    document.add_heading("Job Description Alignment", level=1)
+    document.add_paragraph(job_description[:3000])
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    document.save(output_path)
+
+
+def create_resume_pdf(
+    *,
+    applicant_name: str,
+    role: str,
+    company_name: str,
+    keywords: list[str],
+    ats_bullets: list[str],
+    summary_preview: str,
+    output_path: Path,
+) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    pdf = canvas.Canvas(str(output_path), pagesize=LETTER)
+    _, height = LETTER
+    y = height - 50
+
+    sections = [
+        applicant_name,
+        f"Target Role: {role}",
+        f"Company: {company_name}",
+        "",
+        "ATS Resume Highlights",
+    ]
+    for line in sections:
+        pdf.setFont("Helvetica-Bold" if line in {applicant_name, "ATS Resume Highlights"} else "Helvetica", 12)
+        pdf.drawString(50, y, line)
+        y -= 20
+
+    pdf.setFont("Helvetica", 11)
+    for line in wrap_text(summary_preview, width=92):
+        pdf.drawString(50, y, line)
+        y -= 16
+
+    y -= 8
+    skill_line = "Keywords: " + (", ".join(keywords) if keywords else "General skills")
+    for line in wrap_text(skill_line):
+        pdf.drawString(50, y, line)
+        y -= 16
+
+    y -= 8
+    for bullet in ats_bullets:
+        for idx, line in enumerate(wrap_text(bullet, width=90)):
+            prefix = "• " if idx == 0 else "  "
+            pdf.drawString(50, y, f"{prefix}{line}")
+            y -= 16
+            if y < 60:
+                pdf.showPage()
+                pdf.setFont("Helvetica", 11)
+                y = height - 50
+
+    pdf.save()
+
+
+def upsert_tracker_row(
+    *,
+    tracker_path: Path,
+    applied_date: str,
+    company_name: str,
+    role: str,
+    application_folder: str,
+    resume_docx_filename: str,
+    resume_pdf_filename: str,
+    description: str,
+    job_description: str,
+) -> int:
+    if tracker_path.exists():
+        workbook = load_workbook(tracker_path)
+        worksheet = workbook.active
+    else:
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = "Applications"
+        worksheet.append(TRACKER_HEADERS)
+
+    worksheet.append(
         [
-            (row.get("employee_id"), row.get("employee_name"), row.get("department"), row.get("income"))
-            for row in rows
-        ],
+            applied_date,
+            company_name,
+            role,
+            application_folder,
+            resume_docx_filename,
+            resume_pdf_filename,
+            description,
+            job_description[:500],
+        ]
     )
+    row_number = worksheet.max_row
+    workbook.save(tracker_path)
+    return row_number
 
-    result = conn.execute(sql).fetchall()
-    return [dict(r) for r in result]
 
+def parse_applied_date(raw_date: str | None) -> str:
+    if raw_date is None or raw_date.strip() == "":
+        return date.today().isoformat()
 
-def to_sql_from_question(question: str, top_n: int, threshold: float) -> str:
-    q = question.lower()
-    if "more income" in q or "highest income" in q or "top earner" in q:
-        return TEMPLATES["top_earner"].sql
-    if "top" in q and "income" in q:
-        return TEMPLATES["top_n_earners"].sql.format(n=top_n)
-    if "average" in q and "department" in q:
-        return TEMPLATES["avg_by_department"].sql
-    if "above" in q and "income" in q:
-        return TEMPLATES["above_threshold"].sql.format(threshold=threshold)
-    return TEMPLATES["top_n_earners"].sql.format(n=top_n)
+    try:
+        return date.fromisoformat(raw_date).isoformat()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="application_date must be YYYY-MM-DD") from exc
 
 
 @app.get("/health")
@@ -250,66 +280,77 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/templates")
-def templates() -> list[dict[str, str]]:
-    return [
-        {"key": t.key, "name": t.name, "description": t.description, "sql": t.sql}
-        for t in TEMPLATES.values()
-    ]
+@app.post("/job-application/process", response_model=JobApplicationResponse)
+def process_job_application(payload: JobApplicationRequest) -> JobApplicationResponse:
+    applied_date = parse_applied_date(payload.application_date)
+    base_folder = Path(payload.output_folder).expanduser().resolve()
+    base_folder.mkdir(parents=True, exist_ok=True)
 
+    auto_folder_name = f"{applied_date}_{slugify(payload.company_name)}_{slugify(payload.role)}"
+    folder_name = payload.application_folder_name or auto_folder_name
+    application_folder = base_folder / folder_name
+    application_folder.mkdir(parents=True, exist_ok=True)
 
-@app.post("/upload", response_model=UploadResponse)
-async def upload_csv(file: UploadFile = File(...)) -> UploadResponse:
-    if not file.filename or not file.filename.lower().endswith(".csv"):
-        raise HTTPException(status_code=400, detail="Only CSV files are supported.")
+    keywords = extract_keywords(payload.job_description)
+    ats_bullets = build_ats_bullets(payload.role, keywords)
+    summary_preview = build_summary_preview(payload.role)
 
-    content = await file.read()
-    reader = csv.DictReader(io.StringIO(content.decode("utf-8")))
-    rows = list(reader)
+    safe_docx_name = (
+        payload.resume_filename
+        if payload.resume_filename
+        else f"{slugify(payload.company_name)}_{slugify(payload.role)}_resume.docx"
+    )
+    if not safe_docx_name.lower().endswith(".docx"):
+        safe_docx_name = f"{safe_docx_name}.docx"
 
-    cleaned, report = preprocess_rows(rows)
-    errors = validate_rows(cleaned)
+    resume_docx_path = application_folder / safe_docx_name
+    resume_pdf_path = application_folder / f"{Path(safe_docx_name).stem}.pdf"
+    tracker_path = application_folder / payload.tracker_excel_filename
 
-    if errors:
-        return UploadResponse(dataset_id="", report=report, errors=errors, row_count=0)
+    create_resume_docx(
+        applicant_name=payload.applicant_name,
+        role=payload.role,
+        company_name=payload.company_name,
+        job_description=payload.job_description,
+        keywords=keywords,
+        ats_bullets=ats_bullets,
+        summary_preview=summary_preview,
+        output_path=resume_docx_path,
+    )
+    create_resume_pdf(
+        applicant_name=payload.applicant_name,
+        role=payload.role,
+        company_name=payload.company_name,
+        keywords=keywords,
+        ats_bullets=ats_bullets,
+        summary_preview=summary_preview,
+        output_path=resume_pdf_path,
+    )
 
-    dataset_id = str(uuid.uuid4())
-    with _LOCK:
-        _DATASETS[dataset_id] = cleaned
+    metadata_description = (
+        f"ATS-tailored resume generated for {payload.role} at {payload.company_name}. "
+        f"Keywords: {', '.join(keywords[:8])}"
+    )
+    row_number = upsert_tracker_row(
+        tracker_path=tracker_path,
+        applied_date=applied_date,
+        company_name=payload.company_name,
+        role=payload.role,
+        application_folder=application_folder.name,
+        resume_docx_filename=resume_docx_path.name,
+        resume_pdf_filename=resume_pdf_path.name,
+        description=metadata_description,
+        job_description=payload.job_description,
+    )
 
-    return UploadResponse(dataset_id=dataset_id, report=report, errors=[], row_count=len(cleaned))
-
-
-@app.post("/query", response_model=QueryResponse)
-def query(req: QueryRequest) -> QueryResponse:
-    rows = _DATASETS.get(req.dataset_id)
-    if rows is None:
-        raise HTTPException(status_code=404, detail="Dataset not found. Re-upload file.")
-    result = run_query(rows, req.sql)
-    return QueryResponse(sql=req.sql, rows=result)
-
-
-@app.post("/query/template", response_model=QueryResponse)
-def query_template(req: TemplateQueryRequest) -> QueryResponse:
-    rows = _DATASETS.get(req.dataset_id)
-    if rows is None:
-        raise HTTPException(status_code=404, detail="Dataset not found. Re-upload file.")
-
-    template = TEMPLATES.get(req.template_key)
-    if not template:
-        raise HTTPException(status_code=400, detail="Unknown template key.")
-
-    sql = template.sql.format(n=req.top_n, threshold=req.threshold)
-    result = run_query(rows, sql)
-    return QueryResponse(sql=sql, rows=result)
-
-
-@app.post("/query/chat", response_model=QueryResponse)
-def query_chat(req: ChatQueryRequest) -> QueryResponse:
-    rows = _DATASETS.get(req.dataset_id)
-    if rows is None:
-        raise HTTPException(status_code=404, detail="Dataset not found. Re-upload file.")
-
-    sql = to_sql_from_question(req.question, req.top_n, req.threshold)
-    result = run_query(rows, sql)
-    return QueryResponse(sql=sql, rows=result)
+    return JobApplicationResponse(
+        application_folder=str(application_folder),
+        resume_docx_path=str(resume_docx_path),
+        resume_pdf_path=str(resume_pdf_path),
+        tracker_path=str(tracker_path),
+        applied_date=applied_date,
+        extracted_keywords=keywords,
+        ats_bullets=ats_bullets,
+        summary_preview=summary_preview,
+        metadata_row_number=row_number,
+    )
